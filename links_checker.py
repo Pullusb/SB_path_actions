@@ -6,30 +6,89 @@ from bpy.types import Operator, Panel, PropertyGroup
 
 ## Optional todo: Add a label displaying the number of users of a link (with an added shield icon if there is a fake user)
 
-def get_file_icon(filepath):
-    """Return an appropriate icon based on file extension"""
-    if not filepath:
-        return 'LIBRARY_DATA_BROKEN'
-    
+## Not listed in bpy.path (fonts supported by Blender through FreeType)
+FONT_EXTENSIONS = {'.ttf', '.otf', '.ttc', '.pfb', '.woff', '.woff2'}
+
+def get_extension_icon(filepath):
+    """Return a file type icon from extension, None if unknown (no disk access)"""
     ext = os.path.splitext(filepath)[1].lower()
-    
     if ext == '.blend':
         return 'FILE_BLEND'
+    ## Movie before audio: '.ogg' is listed in both
     elif ext in bpy.path.extensions_image:
         return 'FILE_IMAGE'
     elif ext in bpy.path.extensions_movie:
         return 'FILE_MOVIE'
     elif ext in bpy.path.extensions_audio:
         return 'FILE_SOUND'
+    elif ext in FONT_EXTENSIONS:
+        return 'FILE_FONT'
     elif ext == '.py':
         return 'FILE_SCRIPT'
     elif ext == '.txt':
         return 'FILE_TEXT'
+    return None
+
+def get_file_icon(filepath):
+    """Return an appropriate icon based on file extension"""
+    if not filepath:
+        return 'LIBRARY_DATA_BROKEN'
+    if icon := get_extension_icon(filepath):
+        return icon
     elif os.path.isdir(bpy.path.abspath(filepath)):
         return 'FILE_FOLDER'
-        
     # Default icon for linked data
     return 'LIBRARY_DATA_DIRECT'
+
+## Datablock collections with a filepath and their icon, by priority (first wins when a path is shared,
+## ex: video used both as movie clip and sound).
+## Libraries are left out (keep link icons)
+DATABLOCK_ICONS = (
+    ('movieclips', 'FILE_MOVIE'),
+    ('images', 'FILE_IMAGE'),
+    ('sounds', 'FILE_SOUND'),
+    ('fonts', 'FILE_FONT'),
+    ('volumes', 'FILE_VOLUME'),
+    ('cache_files', 'FILE_CACHE'),
+    ('texts', 'FILE_TEXT'),
+)
+
+def get_datablock_icons():
+    """Return {raw filepath: icon} from datablocks using the path"""
+    icons = {}
+    for collection_name, icon in DATABLOCK_ICONS:
+        for datablock in getattr(bpy.data, collection_name, ()):
+            if filepath := getattr(datablock, 'filepath', ''):
+                icons.setdefault(filepath, icon)
+    return icons
+
+def get_type_icon(filepath, datablock_icons):
+    """Return file type icon. None for libraries and unknown types
+    Extension first: a video used in sequencer also has a sound datablock (its audio track),
+    and sequencer strips have no datablock. Datablock used for unknown or ambiguous extensions (ex: '.ogg')"""
+    ext = os.path.splitext(filepath)[1].lower()
+    ambiguous = ext in bpy.path.extensions_movie and ext in bpy.path.extensions_audio
+    icon = get_extension_icon(filepath)
+    if not icon or ambiguous:
+        icon = datablock_icons.get(filepath) or icon
+    if icon == 'FILE_TEXT' and ext == '.py':
+        icon = 'FILE_SCRIPT'
+    return None if icon == 'FILE_BLEND' else icon
+
+## Raw blender paths must not go through pathlib: on Windows, Path('//src/a.mkv') is read as UNC share '\\src\a.mkv\'.
+## Same rules as Blender: '//' is always blend relative (BLI_path_is_rel), only '\\' is UNC (BLI_path_is_unc).
+
+def display_path(filepath):
+    """Path with OS separators for display, keeping blend relative prefix '//' (UNC paths are unchanged)"""
+    prefix = '//' if filepath.startswith('//') else ''
+    body = filepath[len(prefix):]
+    if os.name == 'nt':
+        body = body.replace('/', '\\')
+    return prefix + body
+
+def path_name(filepath):
+    """Last part of a raw blender path (file or folder name)"""
+    return re.split(r'[\\/]', filepath.rstrip('\\/'))[-1]
 
 def get_latest_version(filepath):
     """Find the latest version of a file in the same directory based on naming pattern"""
@@ -126,6 +185,7 @@ def check_links(context):
     # Get all paths
     viewed = set()
     packed_filepaths = get_packed_filepaths()
+    datablock_icons = get_datablock_icons()
     wm.pa_links_stats.broken_count = 0
     wm.pa_links_stats.absolute_count = 0
     wm.pa_links_stats.relative_count = 0
@@ -146,6 +206,7 @@ def check_links(context):
 
             # Check if it's a blend file
             item.is_blend = current.lower().endswith('.blend')
+            item.type_icon = get_type_icon(current, datablock_icons) or ''
 
             # Check if data is packed
             item.is_packed = current in packed_filepaths
@@ -729,6 +790,7 @@ class PATHACTION_PG_path_list_extended(PropertyGroup):
     is_packed: bpy.props.BoolProperty(default=False)
     is_blend: bpy.props.BoolProperty(default=False)
     is_bundled: bpy.props.BoolProperty(default=False) # Inside Blender install (ex: essentials assets)
+    type_icon: bpy.props.StringProperty(default="") # File type icon (empty for libraries and unknown types)
 
 class PATHACTION_PG_links_stats(PropertyGroup):
     broken_count: bpy.props.IntProperty(default=0)
@@ -796,7 +858,7 @@ class PATHACTION_OT_links_checker(Operator):
     def sort_items(self, items):
         """Sort items based on current sort settings"""
         if self.sort_by == 'NAME':
-            sorted_items = sorted(items, key=lambda x: Path(x.path).name.lower(), reverse=self.reverse_sort)
+            sorted_items = sorted(items, key=lambda x: path_name(x.path).lower(), reverse=self.reverse_sort)
         elif self.sort_by == 'PATH':
             sorted_items = sorted(items, key=lambda x: x.path.lower(), reverse=self.reverse_sort)
         elif self.sort_by == 'TYPE':
@@ -896,9 +958,7 @@ class PATHACTION_OT_links_checker(Operator):
         # Apply search filter if text entered
         search_terms = self.search_field
         if search_terms:
-            ## Note: using '.removeprefix('//')' before using 'Path().name' because Pathlib starting with '//' considered as UNC path on Windows.
-            ## with only one parent ("//../some_file.ext"), last part is misinterpreted as being a folder (thus Path.name returns empty string)
-            filtered_items = [item for item in visible_items if search_terms.lower() in Path(item.path.removeprefix('//')).name.lower()]
+            filtered_items = [item for item in visible_items if search_terms.lower() in path_name(item.path).lower()]
 
             # Nothing found in name, fall back in full path search
             if not filtered_items:
@@ -965,7 +1025,6 @@ class PATHACTION_OT_links_checker(Operator):
                     action_col.separator()
                 prev_status = current_status
             
-            path = Path(item.path)
             abs_path = os.path.abspath(bpy.path.abspath(item.path))
             # Determine status icon
             if item.is_packed:
@@ -974,10 +1033,12 @@ class PATHACTION_OT_links_checker(Operator):
                 status_icon = 'LIBRARY_DATA_BROKEN'
             elif item.is_blend and item.latest_version:
                 status_icon = 'FILE_REFRESH'
-            elif item.is_relative:
-                status_icon = 'LINKED'
             elif item.is_bundled:
                 status_icon = 'BLENDER'
+            elif item.type_icon:
+                status_icon = item.type_icon
+            elif item.is_relative:
+                status_icon = 'LINKED'
             else:
                 status_icon = get_file_icon(abs_path)
             
@@ -993,13 +1054,13 @@ class PATHACTION_OT_links_checker(Operator):
             else:
                 # For blend files, use open_mainfile
                 if item.is_blend:
-                    op = path_row.operator('wm.open_mainfile', text=item.path, emboss=False, icon=status_icon)
+                    op = path_row.operator('wm.open_mainfile', text=display_path(item.path), emboss=False, icon=status_icon)
                     op.filepath = abs_path
                     op.display_file_selector = False
                     op.load_ui = context.preferences.filepaths.use_load_ui
                 else:
                     # For other files, use path_open
-                    path_row.operator('wm.path_open', text=str(path), emboss=False, icon=status_icon).filepath = abs_path
+                    path_row.operator('wm.path_open', text=display_path(item.path), emboss=False, icon=status_icon).filepath = abs_path
             
             # Actions row with consistent spacing
             action_row = action_col.row(align=True)
