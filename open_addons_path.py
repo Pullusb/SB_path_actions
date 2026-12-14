@@ -31,6 +31,7 @@ def get_addons_modules_infos(filter="ALL", module_name_first=False):
 
     addon_list = []
     module_list = []
+    name_list = [] # bl_info names (display names can have a status prefix)
 
     for m in addon_utils.modules():
         n = m.bl_info.get('name','')
@@ -72,19 +73,24 @@ def get_addons_modules_infos(filter="ALL", module_name_first=False):
             addon_list.append((str(fp), n, diskname))
         # module (can access m.bl_info['version']...etc)
         module_list.append(m)
+        name_list.append(n)
 
-    ## / treat duplicate name (check for infos on conflict)
-    # find duplicate indices
-    namelist = [x[1] for x in addon_list]
-    dup_index = list(set(i for i, x in enumerate(namelist) if namelist.count(x) > 1))
-
-    # add version and location name
-    for idx in dup_index:
-        disk_path = addon_list[idx][2] if module_name_first else addon_list[idx][0] 
-        loc = get_addon_location(disk_path)
-        version = str(module_list[idx].bl_info.get('version', '')).replace(" ", "").strip('()')
-        # replace with new tuple
-        addon_list[idx] = (addon_list[idx][0], f'{addon_list[idx][1]} ({loc} {version})', addon_list[idx][2])    
+    ## Same addon name listed multiple times (ex: same extension in two repositories):
+    ## add version and parent directory name, ex: "Path Actions (3.0.1, vscode_development)"
+    for idx, n in enumerate(name_list):
+        if name_list.count(n) < 2:
+            continue
+        disk_path = Path(addon_list[idx][2] if module_name_first else addon_list[idx][0])
+        addon_dir = disk_path.parent if disk_path.name == '__init__.py' else disk_path
+        parent_name = addon_dir.parent.name
+        if parent_name == 'addons':
+            ## Legacy addons are all in an 'addons' folder, use location name instead (user, native, external)
+            parent_name = get_addon_location(str(disk_path))
+        version = module_list[idx].bl_info.get('version', '')
+        if isinstance(version, (tuple, list)):
+            version = '.'.join(str(v) for v in version)
+        infos = ', '.join(str(i) for i in (version, parent_name) if i)
+        addon_list[idx] = (addon_list[idx][0], f'{addon_list[idx][1]} ({infos})', addon_list[idx][2])
 
     return addon_list
 
